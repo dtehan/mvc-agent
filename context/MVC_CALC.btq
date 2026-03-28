@@ -1,0 +1,1003 @@
+/************************************************************************/
+/*                                                                      */
+/*  Property of NCR Corp. All rights reserved.                          */
+/*                                                                      */
+/*  This SQL routine calculates optimal DDL for Multivalue Compression  */
+/*                                                                      */
+/*  Written by:  Jim Calvert - Teradata Canada                          */
+/*  Version 1.0  2003.10.26                                             */  
+/*  Version 1.1  2003.12.01     remove external tables,etc.             */   
+/*  Version 1.2  2004.01.11     correct handling Primary columns & PPI  */ 
+/*  Version 1.3  2004.02.04     fix very long gen'd SQL for count(*)    */ 
+/*                              and improved header table calcs.        */
+/*  Version 1.4  2004.04.02     added a small stats table               */
+/*  Version 1.5  2004.04.29     added user column EXCLUSION table       */
+/*                              improved FORMAT handling                */
+/*                              added SPACE saved extimates             */
+/*                                                                      */
+/*                                                                      */
+/************************************************************************/   
+
+
+/*   This code ONLY supports BTET semantics.   */
+.set session transaction BTET;
+
+/* .run file c:\dev\mvccomp\logon.txt */
+/* .run DDNAME = LOGON */
+.run file logon.txt 
+
+CREATE SET VOLATILE TABLE TableRowCounts ,FALLBACK ,
+     NO BEFORE JOURNAL,
+     NO AFTER JOURNAL
+     (
+      RowCount DECIMAL(18,0))
+UNIQUE PRIMARY INDEX ( RowCount )
+ON COMMIT PRESERVE ROWS;
+
+/** CREATE TEMP TABLE TO CONTAIN ALL USER INCLUDED COLUMNS **/
+CREATE SET VOLATILE TABLE IncludedColumns
+     (
+      Databasename CHAR(30) CHARACTER SET LATIN NOT CASESPECIFIC,
+      TableName CHAR(30) CHARACTER SET LATIN NOT CASESPECIFIC,
+      ColumnName CHAR(30) CHARACTER SET LATIN NOT CASESPECIFIC
+)
+UNIQUE PRIMARY INDEX ( Databasename ,TableName ,ColumnName )
+ON COMMIT PRESERVE ROWS;
+/** READ EDIT Notes below for your EXCLUDED Column Table. **/
+
+
+
+/** CREATE TEMP TABLE TO CONTAIN ALL POTENTIAL VALUES **/
+CREATE SET VOLATILE TABLE Compression_Values
+     (
+      RunDate DATE FORMAT 'YYYY-MM-DD',
+      Databasename CHAR(30) CHARACTER SET LATIN NOT CASESPECIFIC,
+      TableName CHAR(30) CHARACTER SET LATIN NOT CASESPECIFIC,
+      ColumnName CHAR(30) CHARACTER SET LATIN NOT CASESPECIFIC,
+      ValueSavingsRank Smallint,
+      ValueSavings DECIMAL(18,0),
+      ValueCost DECIMAL(18,0),
+      ColumnLength Smallint,
+      CompressValueCnt DECIMAL(18,0),
+      CompressValue VARCHAR(300) CHARACTER SET LATIN NOT CASESPECIFIC
+)
+UNIQUE PRIMARY INDEX ( Databasename ,TableName ,ColumnName, CompressValue )
+ON COMMIT PRESERVE ROWS;
+
+
+/** CREATE TEMP TABLE TO CONTAIN PACKAGE VALUES **/
+CREATE MULTISET VOLATILE TABLE Packages_SUM
+     (     
+      ColumnName CHAR(30) CHARACTER SET LATIN NOT CASESPECIFIC,      
+      PackageName CHAR(8) CHARACTER SET LATIN NOT CASESPECIFIC,
+      PackageSavingsRank Smallint,
+      PackageSavings DECIMAL(18,0),
+      PackageCost DECIMAL(18,0),
+      PackageLength Smallint,
+      CumulativeLength SmallInt      
+)
+ PRIMARY INDEX ( ColumnName, PackageName )
+ON COMMIT PRESERVE ROWS;
+
+/** CREATE TEMP TABLE TO CONTAIN PACKAGE VALUES **/
+CREATE MULTISET VOLATILE TABLE Packages
+     (     
+      ColumnName CHAR(30) CHARACTER SET LATIN NOT CASESPECIFIC,      
+      PackageName CHAR(8) CHARACTER SET LATIN NOT CASESPECIFIC,
+      PackageSavingsRank Smallint,
+      PackageSavings DECIMAL(18,0),
+      PackageCost DECIMAL(18,0),
+      CumulativeLength SmallInt,
+      CumulativeHDRLength Smallint      
+)
+ PRIMARY INDEX ( ColumnName, PackageName )
+ON COMMIT PRESERVE ROWS;
+
+CREATE SET VOLATILE TABLE TableText ,NO FALLBACK ,
+     NO BEFORE JOURNAL,
+     NO AFTER JOURNAL
+     (
+      LineNumber INTEGER,
+      SubLineNumber SMALLINT,
+      LineText VARCHAR(200) CHARACTER SET LATIN NOT CASESPECIFIC)
+ PRIMARY INDEX ( LineNumber, SubLineNumber )
+ON COMMIT PRESERVE ROWS;
+
+CREATE MULTISET VOLATILE TABLE TableText_SHOW ,NO FALLBACK ,
+     NO BEFORE JOURNAL,
+     NO AFTER JOURNAL
+     (
+      LineText VARCHAR(200) CHARACTER SET LATIN NOT CASESPECIFIC)
+ PRIMARY INDEX ( LineText )
+ON COMMIT PRESERVE ROWS;
+
+CREATE SET VOLATILE TABLE TargetTable ,NO FALLBACK ,
+     NO BEFORE JOURNAL,
+     NO AFTER JOURNAL
+     (
+      DatabaseName char(30),
+      TableName char(30))
+ PRIMARY INDEX ( DatabaseName, TableName )
+ON COMMIT PRESERVE ROWS;
+
+
+/*******************************************************************/
+/* STEP 1 - Clean up, Count Rows, Gen & Run SQL to find values     */
+/*******************************************************************/
+
+
+/* Caution: add a trailing blank to tablename    */
+/* .import VARTEXT  file c:\dev\mvccomp\dbname_tbname_CM.txt */
+/* .import VARTEXT DDNAME = WORK0 */
+.import VARTEXT file dbname_tbname_CM.txt
+
+using (In_DBName varCHAR(30), In_TBName varCHAR(30))
+insert into TargetTable (DatabaseName, TableName)
+ Values( :In_DBName, :In_TBName);
+
+/* Export the SHOW TABLE of the target table for later editing */
+
+.SET FOLDLINE ON ALL;
+.SET SIDETITLES ON;
+.SET WIDTH 200;
+.SET FORMAT OFF;
+.SET TITLEDASHES OFF;
+
+/* .export REPORT file c:\dev\mvccomp\dbname_tbname_CM.wrk1 */
+/* .export REPORT DDNAME = WORK1 */
+.export REPORT file dbname_tbname_CM.wrk1
+
+select 'SHOW TABLE '
+||trim(Databasename)
+||'.'||trim(Tablename)
+||' ;'  as "/* Text */"
+from TargetTable;
+
+/* .export DATA file c:\dev\mvccomp\dbname_tbname_CM.wrk2 */
+/* .export DATA DDNAME = WORK2 */
+.export DATA file dbname_tbname_CM.wrk2
+
+.SET RECORDMODE OFF;
+
+/* .run file c:\dev\mvccomp\dbname_tbname_CM.wrk1 */
+/* .run DDNAME = WORK1 */
+.run file dbname_tbname_CM.wrk1
+
+.export reset;
+
+/* .import VARTEXT  file c:\dev\mvccomp\dbname_tbname_CM.wrk2 */
+/* .import VARTEXT DDNAME = WORK2 */
+.import VARTEXT file dbname_tbname_CM.wrk2
+
+.repeat * 
+using (In_LineText varCHAR(200))
+insert into TableText_SHOW (LineText) Values( :In_LineText);
+
+/* Insert the CREATE */
+Insert into TableText
+Select 0, 0, substring(trim(TS.LineText) 
+from 1 for characters(trim(TS.LineText)) - 1 )||' ('
+from TableText_SHOW TS
+where
+substring(trim(TS.LineText) from 1 for index(TS.LineText, ' ')) = 'CREATE';
+
+/* Insert the Columns into new table */
+Insert into TableText
+Select Rank() over ( order by columnid ),
+ 0, LineText
+from TableText_SHOW TS
+, DBC.Columns CLS
+, TargetTable TT
+where CLS.DatabaseName = TT.DatabaseName
+and CLS.TableName = TT.TableName
+and '      '||trim(CLS.ColumnName) 
+      = substring(TS.LineText  
+        from 1 for 6 + index(trim(TS.LineText), ' '));
+        
+/* set up list of ALL Columns first */
+Insert into IncludedColumns
+Select C.DatabaseName
+      ,C.Tablename
+      ,C.ColumnName
+from DBC.Columns C
+,TargetTable TT
+where C.DatabaseName = TT.DatabaseName
+and C.TableName = TT.TableName;
+    
+        
+/*  The following DELETE statement should be EDITED to 
+reflect the real name of your EXCLUDED Column Table.
+
+The User Excluded Column Table, if exists, must be defined as
+DatabaseName CHAR(30)
+TableName    CHAR(30)
+ColumnName   CHAR(30) 
+
+Place in it, any number of tables and their columns which will
+be excluded from THIS Compression evaluation. 
+
+It will fail harmlessly if yourB.yourTB is not defined. 
+*/
+
+Delete from IncludedColumns as IC     
+where IC.DatabaseName = yourDB.yourTB.DatabaseName /*  <<<<<<  Edit Here!  */
+and IC.TableName = yourDB.yourTB.TableName         /*  <<<<<<  Edit Here!  */
+and IC.ColumnName = yourDB.yourTB.ColumnName       /*  <<<<<<  Edit Here!  */
+;
+
+
+/* .export REPORT file c:\dev\mvccomp\dbname_tbname_CM.wrk3 */
+/* .export REPORT DDNAME = WORK3 */
+.export REPORT file dbname_tbname_CM.wrk3
+
+Select 'Insert into TableRowCounts '
+||' Select Count(*) '
+||' from '||trim(Databasename)||'.'||trim(Tablename)||';' as "/* Text */"
+from TargetTable;
+
+.export reset;
+
+/* .run file c:\dev\mvccomp\dbname_tbname_CM.wrk3 */
+/* .run DDNAME = WORK3 */
+.run file dbname_tbname_CM.wrk3
+
+/* .export REPORT file c:\dev\mvccomp\dbname_tbname_CM.wrk4  */
+/* .export REPORT DDNAME = WORK4 */
+.export REPORT file dbname_tbname_CM.wrk4
+
+ Select
+  'INSERT INTO Compression_Values ' As "/* Text_A */"  
+ ,'sel date, ' 
+ ||'''' ||(TRIM(both from COLS.DatabaseName))||'''' 
+ ||','||'''' ||(TRIM(both from COLS.TableName))||'''' 
+ ||','||'''' ||(TRIM(both from COLS.ColumnName))||''''
+  As "/* Text_B1 */" 
+ ,',NULL, NULL, NULL, '||'''' || COLS.ColumnLength||'''' ||', Value_Count ' 
+ As "/* Text_B2 */"
+  , CASE when COLS.ColumnType = 'DA' 
+      then ', CAST((ColValue2(Format ''YYYY-MM-DD'')) AS VARCHAR(260))' 
+         when COLS.ColumnType = 'I1' 
+      then ', CAST((ColValue2(Format ''-(3)9'')) AS VARCHAR(260))'      
+         when COLS.ColumnType = 'I2' 
+      then ', CAST((ColValue2(Format ''-(5)9'')) AS VARCHAR(260))'  
+         when COLS.ColumnType = 'I' 
+      then ', CAST((ColValue2(Format ''-(10)9'')) AS VARCHAR(260))' 
+         when COLS.ColumnType = 'F' 
+      then ', CAST((ColValue2(Format ''-9.99999999999999E-999'')) AS VARCHAR(260))' 
+         when COLS.ColumnType = 'D' 
+      then ', CAST((ColValue2(Format ''--(I).9(F)'')) AS VARCHAR(260))'                   
+    ELSE ', CAST(ColValue2 AS VARCHAR(260))'
+    END As "/* Text_C */"
+ ,'from (sel colvalue, rank(row_count(dec(18))desc),row_count from '  
+  As "/* Text_D */"
+ ,'  (sel '||(TRIM(both from COLS.ColumnName))||', count(*)' As "/* Text_E */"
+ ,' from '||(TRIM(both from COLS.DatabaseName)) 
+ ||'.'||(TRIM(both from COLS.TableName)) As "/* Text_F */"
+ ,' group by 1 Having Count(*) > '||TC.CountThreshold||' )' As "/* Text_G */"
+ ,' COL_1 (colvalue,row_count)' As "/* Text_H */" 
+ ,' ) COL_2 (ColValue2,  Row_Rank, Value_count) ' As "/* Text_L */"
+ ,' WHERE  Row_Rank <= 255;' As "/* Text_M */"
+ 
+ FROM
+( Select 0.00055 * RowCount(Decimal(12,0)) /* eliminate low counts */
+from TableRowCounts AS RC
+, TargetTable TT1
+) TC ( CountThreshold )
+ 
+,( SELECT C.Databasename
+,C.Tablename
+,C.Columnname
+,IDX.Columnname 
+,C.ColumnLength
+,C.ColumnType
+ 
+from ( (TargetTable TT2
+INNER JOIN 
+IncludedColumns IC
+on
+IC.DatabaseName = TT2.DatabaseName
+and IC.TableName = TT2.TableName)
+INNER JOIN
+DBC.Columns C
+on C.DatabaseName = IC.DatabaseName
+and C.TableName = IC.Tablename
+and C.ColumnName = IC.ColumnName )
+
+ LEFT OUTER JOIN
+
+(Select IC.Databasename, IC.Tablename, CO.Columnname
+from 
+DBC.IndexConstraints IC,
+DBC.Columns CO,
+TargetTable TT2
+where
+CO.Databasename = IC.Databasename
+and CO.Tablename = IC.Tablename
+and CO.Databasename = TT2.Databasename
+and CO.Tablename = TT2.Tablename
+and index(ConstraintText, trim(CO.Columnname)) > 0
+union
+Select IND.Databasename, IND.Tablename, IND.Columnname
+from DBC.Indices IND,
+TargetTable TT2
+Where IND.Databasename = TT2.Databasename
+and IND.Tablename = TT2.Tablename
+and indextype in ('P', 'Q' )
+) IDX (Databasename, Tablename, Columnname)
+
+          ON 
+          C.Databasename = IDX.Databasename
+ AND C.Tablename =   IDX.Tablename
+ AND C.Columnname = IDX.Columnname 
+ where 
+ C.Databasename = TT2.Databasename
+ and C.Tablename = TT2.Tablename
+ and
+ (      
+ (C.Columntype in ('D', 'DA', 'F', 'I1', 'I2', 'I' ))
+/* or (Columntype = 'BF' and ColumnLength <256 )  NOT SUPPORTED */
+ or (Columntype = 'CF' and ColumnLength <256 )
+ ) 
+ and C.IDColType IS NULL
+) COLS (Databasename, Tablename, Columnname
+, IDXColumn, ColumnLength, ColumnType)
+ WHERE IDXColumn IS NULL ;
+
+
+.export reset;
+/* .run file c:\dev\mvccomp\dbname_tbname_CM.wrk4  */
+/* .run DDNAME = WORK4 */
+.run file dbname_tbname_CM.wrk4
+
+
+/***************************************************************************/
+/* STEP 2 - Calculate savings & Rank for each value                        */
+/***************************************************************************/
+
+Update Compression_Values
+Set ValueSavings = ColumnLength * CompressValueCnt;
+
+Update Compression_Values 
+From
+(Select  TT.Columnname
+, TT.CompressValue 
+, TT.ValueSavings 
+, Rank() Over ( Partition by TT.Columnname 
+         Order by TT.ValueSavings DESC , TT.CompressValue DESC )
+from Compression_Values TT
+) T1 ( Columnname, CompValue, TheSavings, TheRank)
+Set ValueSavingsRank = T1.TheRank
+Where T1.Columnname = Compression_Values.Columnname
+and (
+(T1.CompValue = Compression_Values.CompressValue)
+or (T1.CompValue is NULL and Compression_Values.CompressValue is NULL)
+);
+
+/* Delete from Compression_Values with savings ranks > 255*/
+Delete from Compression_Values
+where ValueSavingsRank > 255;
+
+
+/* Delete from Compression_Values with extended length > 8100 */
+/* for TVFields Compressible ValuesList                       */
+Delete from Compression_Values
+where ValueSavingsRank * ColumnLength > 8100;
+
+
+/***************************************************************************/
+/* STEP 2A - Calculate savings & costs for each package                    */
+/* A package is the collection of values covered by the next marginal bit. */
+/* The Table Header Cost will be added in a later version.                 */
+/***************************************************************************/
+
+/* single bits which ARE the cost */
+Update Compression_Values 
+From
+(Select  TT.Columnname 
+, TT.CompressValue 
+, TT.ValueSavingsRank 
+, Case When TT.ValueSavingsRank = 1 then 1 * TRC.RowCount / 8
+       When TT.ValueSavingsRank = 2 then 1 * TRC.RowCount / 8
+       When TT.ValueSavingsRank = 4 then 1 * TRC.RowCount / 8
+       When TT.ValueSavingsRank = 8 then 1 * TRC.RowCount / 8
+       When TT.ValueSavingsRank = 16 then 1 * TRC.RowCount / 8
+       When TT.ValueSavingsRank = 32 then 1 * TRC.RowCount / 8
+       When TT.ValueSavingsRank = 64 then 1 * TRC.RowCount / 8
+       When TT.ValueSavingsRank = 128 then 1 * TRC.RowCount / 8 
+       Else 0
+End                                                 
+from Compression_Values TT
+, TableRowCounts TRC
+) T1 ( Columnname, CompValue, SavingsRank, TheCost)
+Set ValueCost = T1.TheCost
+Where T1.Columnname = Compression_Values.Columnname
+and (
+(T1.CompValue = Compression_Values.CompressValue)
+or (T1.CompValue is NULL and Compression_Values.CompressValue is NULL)
+);
+
+/*  Set up Packages_SUM */
+
+Insert into Packages_SUM    
+Select T2.Columnname
+, T2.PackageName
+, NULL
+, T2.TotalSavings as TS
+, T2.TotalCost as TC
+, T2.TotalLength
+, NULL
+from
+
+(Select T1.ColumnName
+, T1.PackageName
+, Sum(T1.TotalSavings) as TTS
+, Sum(T1.TotalCost)as TTC
+, Sum(T1.TotalLength)
+
+from
+(Select
+CVS.ColumnName 
+,Case When CVS.ValueSavingsRank = 1 then 'Pk000001'
+     When CVS.ValueSavingsRank >= 2 and CVS.ValueSavingsRank <= 3
+      then 'Pk000023'
+     When CVS.ValueSavingsRank >= 4 and CVS.ValueSavingsRank <= 7
+      then 'Pk000047'
+     When CVS.ValueSavingsRank >= 8 and CVS.ValueSavingsRank <= 15
+      then 'Pk000815'
+     When CVS.ValueSavingsRank >= 16 and CVS.ValueSavingsRank <= 31
+      then 'Pk001631'
+     When CVS.ValueSavingsRank >= 32 and CVS.ValueSavingsRank <= 63
+      then 'Pk003263'
+     When CVS.ValueSavingsRank >= 64 and CVS.ValueSavingsRank <= 127
+      then 'Pk064127'
+     When CVS.ValueSavingsRank >= 128 and CVS.ValueSavingsRank <= 255
+      then 'Pk128255'
+End                  
+,CVS.ValueSavings     
+,CVS.ValueCost
+,CVS.ColumnLength            
+From Compression_Values CVS
+
+) T1 ( ColumnName, PackageName, TotalSavings, TotalCost, TotalLength)
+Group by 1, 2
+) T2 ( ColumnName, PackageName, TotalSavings, TotalCost,  TotalLength)
+;
+
+/* Sum cumulative savings, costs and value lengths   */
+Insert into Packages
+Select TT.ColumnName
+, TT.PackageName
+, NULL
+, SUM(TT.PackageSavings )
+Over ( Partition by TT.ColumnName
+ Order by TT.ColumnName, TT.PackageName  Rows Unbounded Preceding)
+, SUM(TT.PackageCost )
+Over ( Partition by TT.ColumnName
+ Order by TT.ColumnName, TT.PackageName  Rows Unbounded Preceding)
+, SUM(TT.PackageLength )
+Over ( Partition by TT.ColumnName
+ Order by TT.ColumnName, TT.PackageName  Rows Unbounded Preceding)
+, NULL
+from
+Packages_SUM TT
+;
+
+
+/*  This update chooses those packages providing the optimal marginal */
+/*  saving in order of descending rank.             PACKS 2           */
+/* some of the 1st packages may be neg. BUT are followed by very pos. */
+/* packages due to more values.                                       */
+Update Packages 
+From
+(Select  TT.ColumnName
+, TT.PackageName 
+, (TT.PackageSavings - TT.PackageCost) as NetSaving
+, Rank() Over ( Partition by TT.ColumnName Order by NetSaving DESC)
+from Packages TT
+) T1 ( ColumnName, PackageName, TheNetSaving, TheRank)
+Set PackageSavingsRank = T1.TheRank
+Where T1.ColumnName = Packages.ColumnName
+and T1.PackageName = Packages.PackageName;
+
+
+/* NULL out any values whose packages do not provide net saving */
+/* all lesser saving packages get eliminated.                   */
+Update Compression_Values 
+From
+(Select  TT.Columnname 
+, TT.PackageName                                                 
+from Packages TT
+where ( PackageSavings - PackageCost ) <= 0
+and PackageSavingsRank = 1
+) T1 ( ColumnName, PackageName )
+Set ValueSavings = NULL
+Where T1.Columnname = Compression_Values.Columnname
+and (
+(PackageName = 'Pk000001' and Compression_Values.ValueSavingsRank = 1)
+or (Packagename = 'Pk000023' and Compression_Values.ValueSavingsRank <= 3)
+or (Packagename = 'Pk000047' and Compression_Values.ValueSavingsRank <= 7)
+or (Packagename = 'Pk000815' and Compression_Values.ValueSavingsRank <= 15)
+or (Packagename = 'Pk001631' and Compression_Values.ValueSavingsRank <= 31)
+or (Packagename = 'Pk003263' and Compression_Values.ValueSavingsRank <= 63)
+or (Packagename = 'Pk064127' and Compression_Values.ValueSavingsRank <= 127)
+or (Packagename = 'Pk128255' and Compression_Values.ValueSavingsRank <= 255)
+);
+
+/* Update Compression Values to eliminate all 
+from packages with negative 1st derivative */
+Update Compression_Values 
+From
+(Select  TT.Columnname 
+, TT.PackageName                                                 
+from Packages TT
+where  PackageSavingsRank = 1
+) T1 ( ColumnName, PackageName )
+Set ValueSavings = NULL
+Where T1.ColumnName = Compression_Values.Columnname
+and (
+   (PackageName = 'Pk000001' and Compression_Values.ValueSavingsRank <> 1)
+or (Packagename = 'Pk000023' and Compression_Values.ValueSavingsRank > 3)
+or (Packagename = 'Pk000047' and Compression_Values.ValueSavingsRank > 7)
+or (Packagename = 'Pk000815' and Compression_Values.ValueSavingsRank > 15)
+or (Packagename = 'Pk001631' and Compression_Values.ValueSavingsRank > 31)
+or (Packagename = 'Pk003263' and Compression_Values.ValueSavingsRank > 63)
+or (Packagename = 'Pk064127' and Compression_Values.ValueSavingsRank > 127)
+);  
+
+/* Simply eliminate negative saving packages. */
+Delete from Packages
+where ColumnName in (
+  Select ColumnName
+  from Packages TT
+  where PackageSavingsRank = 1 and (PackageSavings - PackageCost) <= 0 
+);
+
+
+/*  Update Rank of Package Savings with cumulative Table Header cost  */
+Update Packages 
+From
+(Select  TT.ColumnName
+,T1.NS
+,CumulativeLength
+,SUM(CumulativeLength)
+Over (Order by T1.NS Desc Rows Unbounded Preceding) as CCLength
+from
+(Select  TT.ColumnName
+, sum(TT.PackageSavings - TT.PackageCost ) as NetSaving
+from  Packages TT
+group by 1
+)T1(Columnname, NS)
+, Packages TT
+where TT.ColumnName = T1.ColumnName
+and PackageSavingsRank = 1
+)T2(ColumnName, NetSave, CmlLength, CCLength2 )
+Set CumulativeHDRLength = T2.CCLength2
+Where T2.ColumnName = Packages.ColumnName
+; 
+
+
+/* Update Compression Values where their cumulative length 
+    exceeds the allowable Row Header space. */
+Update Compression_Values 
+From
+(Select  TT.Columnname 
+, TT.PackageName                                                 
+from Packages TT
+/* the approximate magic Header limit from 64K, this needs review */
+where TT.CumulativeHDRLength > 40000   
+) T1 ( ColumnName, PackageName )
+Set ValueSavings = NULL
+Where T1.Columnname = Compression_Values.Columnname
+and (
+(PackageName = 'Pk000001' and Compression_Values.ValueSavingsRank = 1)
+or (Packagename = 'Pk000023' and Compression_Values.ValueSavingsRank <= 3)
+or (Packagename = 'Pk000047' and Compression_Values.ValueSavingsRank <= 7)
+or (Packagename = 'Pk000815' and Compression_Values.ValueSavingsRank <= 15)
+or (Packagename = 'Pk001631' and Compression_Values.ValueSavingsRank <= 31)
+or (Packagename = 'Pk003263' and Compression_Values.ValueSavingsRank <= 63)
+or (Packagename = 'Pk064127' and Compression_Values.ValueSavingsRank <= 127)
+or (Packagename = 'Pk128255' and Compression_Values.ValueSavingsRank <= 255)
+);  
+
+/* The next piece of code needs streamlining */
+
+/* Update Compression Values to set Max. ValueSavingsRank to 8888 for Case */
+/* This sets the value for case where ONLY ONE compression value was found */
+Update Compression_Values 
+From
+(Select  TT.Columnname 
+, Max(ValueSavingsRank)                                                 
+from Compression_Values TT
+where ValueSavings is not NULL
+group by Columnname
+) T1 ( ColumnName, MaxValueRank )
+Set ValueSavingsRank = 8888
+Where T1.ColumnName = Compression_Values.Columnname
+and T1.MaxValueRank = Compression_Values.ValueSavingsRank
+and T1.MaxValueRank = 1
+;
+
+/* Update Compression Values to set Max. ValueSavingsRank to 9999 for Case */
+/* Sets the value for case where multiple compression values were found */
+Update Compression_Values 
+From
+(Select  TT.Columnname 
+, Max(ValueSavingsRank)
+where ValueSavings is not NULL                                                 
+from Compression_Values TT
+group by Columnname
+) T1 ( ColumnName, MaxValueRank )
+Set ValueSavingsRank = 9999
+Where T1.ColumnName = Compression_Values.Columnname
+and T1.MaxValueRank = Compression_Values.ValueSavingsRank
+and ValueSavingsRank <> 8888
+;
+
+
+/* This sets the value to "NULL" where null value was found */
+/* so that we can set the word NULL in the value list */
+Update Compression_Values 
+Set CompressValue = 'NULL'
+where CompressValue is NULL
+and ValueSavings is not NULL;
+
+
+/* Miscellaneous Cleanup of Show Table Output */
+Delete from TableText 
+where LineText is NULL;
+
+Update TableText 
+set LineText = Trim(LineText);
+
+
+/* add $C to tablename, watch out for tablenames longer than 28!! */
+Update TableText
+from TargetTable TT
+Set LineText = substring(Linetext from 1 for
+(index(Linetext, trim(TT.DatabaseName)||'.'||trim(TT.TableName)))
+ - 1 + Character_Length(trim(TT.DatabaseName)||'.'||trim(TT.TableName)))
+||'$C'
+||substring(Linetext from 
+(index(Linetext, trim(TT.DatabaseName)||'.'||trim(TT.TableName)))
+ + Character_Length(trim(TT.DatabaseName)||'.'||trim(TT.TableName)))
+where Linenumber = 
+(Select Min(Linenumber)
+from TableText)
+;
+
+/* delete remnants of earlier compressions BUT ADD a comma back in */
+Update TableText
+Set Linetext 
+      = substring(Linetext from 1 for (Index(Linetext,' COMPRESS ') - 1))||','
+where Index(Linetext,' COMPRESS ') > 0   
+;
+
+/* delete last character , either comma or semicolon, 
+from the end of all compressible attribute lines */
+Update TableText
+from
+(Select Distinct Columnname
+from Compression_Values 
+where ValueSavings is not NULL
+) T1 (ColName)
+set LineText = substring(LineText from 1 for Character_Length(LineText) - 1 )
+where 
+T1.ColName = substring(LineText from 1 for index(LineText,' '))
+;
+
+
+/* Finally build the Create Table with new compression values */
+Insert into TableText
+Select 
+TT.Linenumber
+, CVS.ValueSavingsRank
+, CASE when CVS.ValueSavingsRank = 1 then /* first of rank */
+       (  CASE when CLS.ColumnType = 'DA' then
+               (CASE when CVS.CompressValue = 'NULL' then 'COMPRESS (NULL,'    
+                    else ' COMPRESS (DATE '''||trim(CVS.CompressValue)||''',' 
+               END)
+           when CLS.ColumnType = 'CF' then 
+               (CASE when CVS.CompressValue = 'NULL' then 'COMPRESS (NULL,'    
+            else ' COMPRESS ('''||trim(Trailing from CVS.CompressValue)||''',' 
+               END)           
+           when CLS.ColumnType = 'BF' then 
+               (CASE when CVS.CompressValue = 'NULL' then 'COMPRESS (NULL,'    
+                    else ' COMPRESS ('''||trim(CVS.CompressValue)||''',' 
+               END)                      
+           Else ' COMPRESS ('||trim(Trailing from CVS.CompressValue)||','
+           END )
+        
+       when CVS.ValueSavingsRank = 9999 then /* last of rank */
+       (  CASE when CLS.ColumnType = 'DA' then
+               (CASE when CVS.CompressValue = 'NULL' then ' NULL ),'    
+                    else ' DATE '''||trim( CVS.CompressValue)||'''),' 
+               END)             
+           when CLS.ColumnType = 'CF' then 
+               (CASE when CVS.CompressValue = 'NULL' then ' NULL ),'    
+                    else ''''||trim(Trailing from CVS.CompressValue)||'''),' 
+               END)           
+           when CLS.ColumnType = 'BF' then 
+               (CASE when CVS.CompressValue = 'NULL' then ' NULL ),'    
+                    else ''''||trim(CVS.CompressValue)||'''),' 
+               END)           
+           Else ''||trim(Trailing from CVS.CompressValue)||'),'
+           END )
+           
+       when CVS.ValueSavingsRank = 8888 then /* ONLY one of rank */
+       (  CASE when CLS.ColumnType = 'DA' then
+               (CASE when CVS.CompressValue = 'NULL' then 'COMPRESS ( NULL ),'    
+                   else  ' COMPRESS (DATE '''||trim(CVS.CompressValue)||'''),' 
+               END)
+           when CLS.ColumnType = 'CF' then
+               (CASE when CVS.CompressValue = 'NULL' then 'COMPRESS ( NULL ),'    
+          else  ' COMPRESS ('''||trim(Trailing from CVS.CompressValue)||'''),' 
+               END)           
+           when CLS.ColumnType = 'BF' then
+               (CASE when CVS.CompressValue = 'NULL' then 'COMPRESS ( NULL ),'    
+                    else  'COMPRESS ('''||trim(CVS.CompressValue)||'''),' 
+               END)           
+           Else ' COMPRESS ('||trim(Trailing from CVS.CompressValue)||'),'
+           END )          
+              
+       else    /* intermediates of rank */
+       (  CASE when CLS.ColumnType = 'DA' then 
+               (CASE when CVS.CompressValue = 'NULL' then ' NULL ,'    
+                    else  ' DATE '''||trim(CVS.CompressValue)||''',' 
+               END)
+           when CLS.ColumnType = 'CF' then
+               (CASE when CVS.CompressValue = 'NULL' then ' NULL ,'    
+                    else  ''''||trim(Trailing from CVS.CompressValue)||''',' 
+               END)           
+           when CLS.ColumnType = 'BF' then
+               (CASE when CVS.CompressValue = 'NULL' then ' NULL ,'    
+                    else  ''''||trim(CVS.CompressValue)||''',' 
+               END)                            
+           Else ''||trim(Trailing from CVS.CompressValue)||','
+           END )
+      END
+      
+  
+  From Compression_Values as CVS
+  ,DBC.Columns as CLS
+  ,TargetTable as TTB
+  ,(
+  Select LineNumber
+  , SubLineNumber
+  , LineText
+  from TableText
+  ) TT (LineNumber, SubLineNumber, LineText)
+  
+Where 
+CLS.DatabaseName = TTB.DatabaseName
+and CLS.TableName = TTB.TableName
+
+and CVS.ColumnName = CLS.ColumnName
+and CVS.ColumnName = substring(TT.LineText from 1 for index(TT.LineText, ' '))
+and CVS.ValueSavings is not NULL
+;
+
+
+/* delete comma from the end of last attribute line 
+    if there and add right parenthesis */
+Update TableText
+set LineText = substring(LineText from 1 
+     for Character_Length(LineText) - 1 )||')'
+where (LineNumber, SubLinenumber) in 
+( Select LineNumber, Max(SubLinenumber) 
+from Tabletext 
+where Linenumber = 
+( Select Max(Linenumber) 
+from TableText)
+group by LineNumber
+)
+and substring(LineText from Character_Length(LineText) for 1 ) = ','
+;
+
+/* Insert the PRIMARY INDEX declaration clause */
+Insert into TableText
+Select T1.MaxLine, 0, 
+CASE when UF.UFlag = 'Y' 
+     THEN 'UNIQUE PRIMARY INDEX '||trim(UF.IXName)||' ( '
+ELSE 'PRIMARY INDEX '||trim(UF.IXName)||' ( '
+END
+from 
+(Select 1 + Max(LineNumber)
+from TableText
+) T1 ( MaxLine )
+,(Select Distinct UniqueFlag, coalesce( IndexName, ' ' )
+from DBC.Indices I
+, TargetTable TT
+where
+I.Databasename = TT.Databasename
+and I.Tablename = TT.Tablename
+and IndexNumber = 1
+) UF (UFlag, IXName)
+;
+
+/* Insert the PRIMARY INDEX columns */
+Insert into TableText
+Select T1.MaxLine, CLS.ColumnPosition, 
+CASE when CLS.ColumnPosition = MC.MaxPos 
+	THEN trim(CLS.ColumnName)||' )'
+ELSE trim(CLS.ColumnName)||','
+END 
+from DBC.Indices CLS
+, TargetTable TT1
+,(Select 1 + Max(LineNumber)
+from TableText
+) T1 ( MaxLine )
+,(Select MAX(ColumnPosition)
+from DBC.Indices I
+, TargetTable TT
+where
+I.Databasename = TT.Databasename
+and I.Tablename = TT.Tablename
+and IndexNumber = 1
+) MC (MaxPos)
+where
+CLS.Databasename = TT1.Databasename
+and CLS.Tablename = TT1.Tablename
+and IndexNumber = 1
+;
+
+
+/* Insert the PARTITIONING CONSTRAINT if it exists */
+Insert into TableText
+Select T1.MaxLine, 0, 
+'PARTITION BY '||substring(substring(IC.ConstraintText from 9)
+                 from 1 for characters(substring(IC.ConstraintText from 9)) - 22)
+from DBC.IndexConstraints IC,
+TargetTable TT1
+,(Select 1 + Max(LineNumber)
+from TableText
+) T1 ( MaxLine )
+where
+IC.Databasename = TT1.Databasename
+and IC.Tablename = TT1.Tablename
+and ConstraintType = 'Q';
+
+
+/* Insert the final Semicolon  */
+Insert into TableText
+Select T1.MaxLine, 0, ';'
+from  
+TargetTable TT1
+,(Select 1 + Max(LineNumber)
+from TableText
+) T1 ( MaxLine );
+
+
+
+/* WARNING WARNING WARNING WARNING */
+/* THE FOLLOWING DROP STATEMENT SHOULD BE COMMENTED OUT IN  */
+/* PRODUCTION ENVIRONMENTS.                                  */ 
+/* REMOVE COMMENTS IN REPETITIVE TEST ENVIRONMENTS ONLY .    */ 
+/*  or PRESERVE WORK FILE #5 AND RUN UNDER YOUR REGULAR     */
+/* AFTER MANUALLY VERIFYING ALL IS CORRECT.                 */
+
+/*
+ Insert into TableText
+Select -1,0,
+'Drop Table '||trim(DatabaseName)||'.'||trim(TableName)||'$C;'
+from TargetTable TT
+;  
+*/
+
+/* .export REPORT file c:\dev\mvccomp\dbname_tbname_CM.wrk5 */
+/* .export REPORT DDNAME = WORK5 */
+.export REPORT file dbname_tbname_CM.wrk5
+
+Select LineText as "/* Text */"
+from TableText
+Order by LineNumber, SubLineNumber;
+
+.export reset
+
+/* .run file c:\dev\mvccomp\dbname_tbname_CM.wrk5 */
+/* .run DDNAME = WORK5 */
+.run file dbname_tbname_CM.wrk5
+
+
+.SET FOLDLINE OFF ALL;
+.SET SIDETITLES OFF;
+.SET WIDTH 80;
+.SET FORMAT ON;
+.SET TITLEDASHES ON;
+.set HEADING ' PROFORMA SAVINGS BY COLUMN '
+
+Select Specs.Colname as ColumnName
+, TRC.RowCount * Specs.Collen(format 'zzz,zzz,zzz,zzz,zz9') as Uncomp_Space
+, (TRC.RowCount * Specs.Collen) - (zeroifnull(Savings.Colsave))(format 'zzz,zzz,zzz,zzz,zz9') as Comp_Space
+, 100 * ((Uncomp_Space - Comp_Space)/(Uncomp_Space(float)) (Decimal (3,2)))(format 'zz9') as Pct_Saved 
+from
+
+((Select ColumnName
+, ColumnLength 
+, columnID
+from
+DBC.Columns COLS
+, 
+(Select distinct DatabaseName
+, TableName
+from Compression_Values 
+) DBTB ( DBN, TBN )
+where 
+COLS.DatabaseName = DBTB.DBN
+and COLS.TableName = DBTB.TBN
+) Specs ( Colname, Collen, ColID )
+left outer join
+(Select ColumnName
+, sum(ValueSavings - ValueCost)
+from Compression_Values
+group by 1
+) Savings (Colname, Colsave )
+on Specs.Colname = Savings.Colname)
+,
+TableRowCounts TRC
+order by ColID;
+
+
+.set HEADING ' ESTIMATED CURRENTPERM SAVINGS (Real Space savings is RAID dependent)'
+Select 
+(sum(USpace) - sum(CSpace))(format 'zzz,zzz,zzz,zzz,zz9') as Space_Saved
+
+from 
+(Select Specs.Colname 
+, TRC.RowCount * Specs.Collen 
+, (TRC.RowCount * Specs.Collen) - (zeroifnull(Savings.Colsave)) 
+from
+
+((Select ColumnName
+, ColumnLength  
+, columnID
+from
+DBC.Columns COLS
+, 
+(Select distinct DatabaseName
+, TableName
+from Compression_Values 
+) DBTB ( DBN, TBN )
+where 
+COLS.DatabaseName = DBTB.DBN
+and COLS.TableName = DBTB.TBN
+) Specs ( Colname, Collen, ColID )
+left outer join
+(Select ColumnName
+, sum(ValueSavings - ValueCost)
+from Compression_Values
+group by 1
+) Savings (Colname, Colsave )
+on Specs.Colname = Savings.Colname)
+,
+TableRowCounts TRC
+) FD ( colname, USpace, CSpace )
+;
+
+
+
+/**************************************************************************/
+/*  The following actions are normally                                    */
+/*    commented out but can be used for debugging.                        */
+/**************************************************************************/
+/* 
+Delete from Compwork.DebugTabText_SHOW all;
+Insert into Compwork.DebugTabText_SHOW 
+Select * from TableText_SHOW;
+
+Delete from CompWork.DebugTabText all;
+Insert into CompWork.DebugTabText 
+Select * from TableText;
+
+Delete from CompWork.DebugCompValues all;
+Insert into CompWork.DebugCompValues
+Select * from Compression_Values;
+
+Delete from CompWork.DebugPacks all;
+Insert into CompWork.DebugPacks
+Select * from Packages;
+*/ 
+
+
+.quit;
+
+
